@@ -2,20 +2,88 @@
 
 from typing import List, Dict, Any, Tuple
 from .openrouter import query_models_parallel, query_model
-from .config import COUNCIL_MODELS, CHAIRMAN_MODEL
+from .config import COUNCIL_MODELS, CHAIRMAN_MODEL, MAX_HISTORY_TURNS
 
 
-async def stage1_collect_responses(user_query: str) -> List[Dict[str, Any]]:
+def format_conversation_history(
+    messages: List[Dict[str, Any]],
+    max_turns: int = MAX_HISTORY_TURNS
+) -> str:
+    """
+    Format persisted conversation messages into a history context block.
+
+    Only user question + Stage 3 final answer per turn — Stage 1/2 raw
+    outputs are deliberately excluded (they contain model names, which
+    would break Stage 2 anonymization on later turns).
+
+    Pairs messages explicitly: a turn is a user message immediately
+    followed by an assistant message. Orphaned user messages (a failed
+    council run persists the user message but no assistant reply) and
+    turns whose stage3 answer is an error are skipped.
+
+    Args:
+        messages: conversation["messages"] BEFORE the new user message is added
+        max_turns: keep only the most recent N valid turns
+
+    Returns:
+        Formatted history text, or "" when there is no usable history
+    """
+    turns = []
+    i = 0
+    while i < len(messages) - 1:
+        current, following = messages[i], messages[i + 1]
+        if current.get("role") == "user" and following.get("role") == "assistant":
+            stage3 = following.get("stage3") or {}
+            answer = (stage3.get("response") or "").strip()
+            if answer and not answer.startswith("Error:"):
+                turns.append((current.get("content", ""), answer))
+            i += 2
+        else:
+            i += 1
+
+    turns = turns[-max_turns:]
+    if not turns:
+        return ""
+
+    return "\n\n".join(
+        f"User: {question}\nAssistant (final council answer): {answer}"
+        for question, answer in turns
+    )
+
+
+def _history_section(history_context: str) -> str:
+    """Render the optional history block prepended to stage prompts."""
+    if not history_context:
+        return ""
+    return f"""For context, here is the previous conversation between the user and the council:
+
+{history_context}
+
+"""
+
+
+async def stage1_collect_responses(
+    user_query: str,
+    history_context: str = ""
+) -> List[Dict[str, Any]]:
     """
     Stage 1: Collect individual responses from all council models.
 
     Args:
         user_query: The user's question
+        history_context: Optional formatted conversation history
 
     Returns:
         List of dicts with 'model' and 'response' keys
     """
-    messages = [{"role": "user", "content": user_query}]
+    if history_context:
+        content = f"""{_history_section(history_context)}Now, the user's new question is:
+
+{user_query}"""
+    else:
+        content = user_query
+
+    messages = [{"role": "user", "content": content}]
 
     # Query all models in parallel
     responses = await query_models_parallel(COUNCIL_MODELS, messages)
@@ -34,7 +102,8 @@ async def stage1_collect_responses(user_query: str) -> List[Dict[str, Any]]:
 
 async def stage2_collect_rankings(
     user_query: str,
-    stage1_results: List[Dict[str, Any]]
+    stage1_results: List[Dict[str, Any]],
+    history_context: str = ""
 ) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
     """
     Stage 2: Each model ranks the anonymized responses.
@@ -42,6 +111,7 @@ async def stage2_collect_rankings(
     Args:
         user_query: The original user query
         stage1_results: Results from Stage 1
+        history_context: Optional formatted conversation history
 
     Returns:
         Tuple of (rankings list, label_to_model mapping)
@@ -61,7 +131,7 @@ async def stage2_collect_rankings(
         for label, result in zip(labels, stage1_results)
     ])
 
-    ranking_prompt = f"""You are evaluating different responses to the following question:
+    ranking_prompt = f"""{_history_section(history_context)}You are evaluating different responses to the following question:
 
 Question: {user_query}
 
@@ -115,7 +185,8 @@ Now provide your evaluation and ranking:"""
 async def stage3_synthesize_final(
     user_query: str,
     stage1_results: List[Dict[str, Any]],
-    stage2_results: List[Dict[str, Any]]
+    stage2_results: List[Dict[str, Any]],
+    history_context: str = ""
 ) -> Dict[str, Any]:
     """
     Stage 3: Chairman synthesizes final response.
@@ -124,10 +195,13 @@ async def stage3_synthesize_final(
         user_query: The original user query
         stage1_results: Individual model responses from Stage 1
         stage2_results: Rankings from Stage 2
+        history_context: Optional formatted conversation history
 
     Returns:
         Dict with 'model' and 'response' keys
     """
+    import asyncio
+
     # Build comprehensive context for chairman
     stage1_text = "\n\n".join([
         f"Model: {result['model']}\nResponse: {result['response']}"
@@ -139,7 +213,7 @@ async def stage3_synthesize_final(
         for result in stage2_results
     ])
 
-    chairman_prompt = f"""You are the Chairman of an LLM Council. Multiple AI models have provided responses to a user's question, and then ranked each other's responses.
+    chairman_prompt = f"""{_history_section(history_context)}You are the Chairman of an LLM Council. Multiple AI models have provided responses to a user's question, and then ranked each other's responses.
 
 Original Question: {user_query}
 
@@ -156,21 +230,45 @@ Your task as Chairman is to synthesize all of this information into a single, co
 
 Provide a clear, well-reasoned final answer that represents the council's collective wisdom:"""
 
+    # Step 1: log prompt size
+    prompt_chars = len(chairman_prompt)
+    prompt_tokens_est = prompt_chars // 4
+    print(f"[stage3] chairman={CHAIRMAN_MODEL}")
+    print(f"[stage3] prompt size: {prompt_chars} chars, ~{prompt_tokens_est} tokens")
+
     messages = [{"role": "user", "content": chairman_prompt}]
 
-    # Query the chairman model
-    response = await query_model(CHAIRMAN_MODEL, messages)
+    try:
+        # Step 2: explicit max_tokens; Step 4: timeout wrapper
+        response = await asyncio.wait_for(
+            query_model(CHAIRMAN_MODEL, messages, max_tokens=6000),
+            timeout=150.0
+        )
+    except asyncio.TimeoutError:
+        err = f"Error: Chairman model ({CHAIRMAN_MODEL}) timed out after 150s"
+        print(f"[stage3] {err}")
+        return {"model": CHAIRMAN_MODEL, "response": err}
+    except Exception as e:
+        err = f"Error: Chairman model raised {type(e).__name__}: {e}"
+        print(f"[stage3] {err}")
+        return {"model": CHAIRMAN_MODEL, "response": err}
+
+    # Step 1: log raw response
+    print(f"[stage3] raw response from chairman: {response}")
 
     if response is None:
-        # Fallback if chairman fails
-        return {
-            "model": CHAIRMAN_MODEL,
-            "response": "Error: Unable to generate final synthesis."
-        }
+        err = f"Error: Chairman model ({CHAIRMAN_MODEL}) returned None (check logs above for details)"
+        return {"model": CHAIRMAN_MODEL, "response": err}
 
+    content = response.get('content') or ''
+    if not content:
+        err = f"Error: Chairman model ({CHAIRMAN_MODEL}) returned empty content (finish_reason / raw structure logged above)"
+        return {"model": CHAIRMAN_MODEL, "response": err}
+
+    print(f"[stage3] content length: {len(content)} chars")
     return {
         "model": CHAIRMAN_MODEL,
-        "response": response.get('content', '')
+        "response": content
     }
 
 
@@ -293,18 +391,22 @@ Title:"""
     return title
 
 
-async def run_full_council(user_query: str) -> Tuple[List, List, Dict, Dict]:
+async def run_full_council(
+    user_query: str,
+    history_context: str = ""
+) -> Tuple[List, List, Dict, Dict]:
     """
     Run the complete 3-stage council process.
 
     Args:
         user_query: The user's question
+        history_context: Optional formatted conversation history
 
     Returns:
         Tuple of (stage1_results, stage2_results, stage3_result, metadata)
     """
     # Stage 1: Collect individual responses
-    stage1_results = await stage1_collect_responses(user_query)
+    stage1_results = await stage1_collect_responses(user_query, history_context)
 
     # If no models responded successfully, return error
     if not stage1_results:
@@ -314,7 +416,9 @@ async def run_full_council(user_query: str) -> Tuple[List, List, Dict, Dict]:
         }, {}
 
     # Stage 2: Collect rankings
-    stage2_results, label_to_model = await stage2_collect_rankings(user_query, stage1_results)
+    stage2_results, label_to_model = await stage2_collect_rankings(
+        user_query, stage1_results, history_context
+    )
 
     # Calculate aggregate rankings
     aggregate_rankings = calculate_aggregate_rankings(stage2_results, label_to_model)
@@ -323,7 +427,8 @@ async def run_full_council(user_query: str) -> Tuple[List, List, Dict, Dict]:
     stage3_result = await stage3_synthesize_final(
         user_query,
         stage1_results,
-        stage2_results
+        stage2_results,
+        history_context
     )
 
     # Prepare metadata

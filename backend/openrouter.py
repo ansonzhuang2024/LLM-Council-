@@ -8,7 +8,8 @@ from .config import OPENROUTER_API_KEY, OPENROUTER_API_URL
 async def query_model(
     model: str,
     messages: List[Dict[str, str]],
-    timeout: float = 120.0
+    timeout: float = 120.0,
+    max_tokens: Optional[int] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Query a single model via OpenRouter API.
@@ -17,6 +18,7 @@ async def query_model(
         model: OpenRouter model identifier (e.g., "openai/gpt-4o")
         messages: List of message dicts with 'role' and 'content'
         timeout: Request timeout in seconds
+        max_tokens: Optional max output tokens
 
     Returns:
         Response dict with 'content' and optional 'reasoning_details', or None if failed
@@ -30,6 +32,8 @@ async def query_model(
         "model": model,
         "messages": messages,
     }
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
 
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
@@ -43,13 +47,25 @@ async def query_model(
             data = response.json()
             message = data['choices'][0]['message']
 
+            content = message.get('content')
+
+            # Step 3: if content is missing/empty, dump full message structure for debugging
+            if not content:
+                print(f"[openrouter] WARNING: empty/null content for {model}")
+                print(f"[openrouter] full message keys: {list(message.keys())}")
+                print(f"[openrouter] full message: {message}")
+                finish_reason = data['choices'][0].get('finish_reason')
+                print(f"[openrouter] finish_reason: {finish_reason}")
+                usage = data.get('usage')
+                print(f"[openrouter] usage: {usage}")
+
             return {
-                'content': message.get('content'),
+                'content': content,
                 'reasoning_details': message.get('reasoning_details')
             }
 
     except Exception as e:
-        print(f"Error querying model {model}: {e}")
+        print(f"[openrouter] Error querying model {model}: {type(e).__name__}: {e}")
         return None
 
 

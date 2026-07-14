@@ -1,4 +1,4 @@
-# LLM Council
+# LLM Council（智议院）
 
 ![llmcouncil](header.jpg)
 

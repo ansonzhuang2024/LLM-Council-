@@ -23,6 +23,7 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - Graceful degradation: returns None on failure, continues with successful responses
 
 **`council.py`** - The Core Logic
+- `format_conversation_history()`: Renders the last `MAX_HISTORY_TURNS` (user, assistant) pairs as a text block for multi-turn follow-ups. Each turn = user question + Stage 3 final answer ONLY — Stage 1/2 raw outputs are deliberately excluded (they contain model names and would break Stage 2 anonymization on later turns). Skips orphaned user messages (failed council runs) and turns whose stage3 response starts with "Error:". Injected into all three stage prompts via the optional `history_context` param; `main.py` computes it from `conversation["messages"]` before the new user message is persisted.
 - `stage1_collect_responses()`: Parallel queries to all council models
 - `stage2_collect_rankings()`:
   - Anonymizes responses as "Response A, B, C, etc."
