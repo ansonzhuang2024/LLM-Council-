@@ -1,8 +1,19 @@
 """3-stage LLM Council orchestration."""
 
-from typing import List, Dict, Any, Tuple
+import asyncio
+import json
+import random
+import re
+from typing import List, Dict, Any, Callable, Optional, Tuple
+
 from .openrouter import query_models_parallel, query_model
-from .config import COUNCIL_MODELS, CHAIRMAN_MODEL, MAX_HISTORY_TURNS
+from .config import (
+    COUNCIL_MODELS,
+    CHAIRMAN_MODEL,
+    MAX_HISTORY_TURNS,
+    EVAL_DIMENSIONS,
+    PROMPT_PROFILES,
+)
 
 
 def format_conversation_history(
@@ -64,7 +75,8 @@ def _history_section(history_context: str) -> str:
 
 async def stage1_collect_responses(
     user_query: str,
-    history_context: str = ""
+    history_context: str = "",
+    profile: str = "default"
 ) -> List[Dict[str, Any]]:
     """
     Stage 1: Collect individual responses from all council models.
@@ -72,6 +84,8 @@ async def stage1_collect_responses(
     Args:
         user_query: The user's question
         history_context: Optional formatted conversation history
+        profile: PROMPT_PROFILES key; the prefix is prepended for ALL council
+            models so Stage 2 peer review compares structurally similar outputs
 
     Returns:
         List of dicts with 'model' and 'response' keys
@@ -82,6 +96,10 @@ async def stage1_collect_responses(
 {user_query}"""
     else:
         content = user_query
+
+    profile_prefix = PROMPT_PROFILES.get(profile, "")
+    if profile_prefix:
+        content = f"{profile_prefix}\n\n{content}"
 
     messages = [{"role": "user", "content": content}]
 
@@ -100,133 +118,303 @@ async def stage1_collect_responses(
     return stage1_results
 
 
+def build_evaluator_packets(
+    stage1_results: List[Dict[str, Any]],
+    evaluators: Optional[List[str]] = None,
+    rng: Optional[random.Random] = None
+) -> List[Dict[str, Any]]:
+    """
+    R1: Build one anonymized review packet per evaluator.
+
+    - The evaluator's own Stage 1 answer is excluded (R1.1)
+    - Response order is shuffled independently per evaluator (R1.2), and
+      anonymous labels are assigned AFTER shuffling, so the same label maps
+      to different models for different evaluators
+
+    Args:
+        stage1_results: Successful Stage 1 responses
+        evaluators: Models acting as evaluators (defaults to COUNCIL_MODELS)
+        rng: Injectable Random for deterministic tests
+
+    Returns:
+        List of packets: {evaluator, labels, label_to_model, responses_text}
+    """
+    if evaluators is None:
+        evaluators = COUNCIL_MODELS
+    if rng is None:
+        rng = random.Random()
+
+    packets = []
+    for evaluator in evaluators:
+        candidates = [r for r in stage1_results if r["model"] != evaluator]
+        if not candidates:
+            continue
+        rng.shuffle(candidates)
+        labels = [f"Response {chr(65 + i)}" for i in range(len(candidates))]
+        packets.append({
+            "evaluator": evaluator,
+            "labels": labels,
+            "label_to_model": {
+                label: r["model"] for label, r in zip(labels, candidates)
+            },
+            "responses_text": "\n\n".join(
+                f"{label}:\n{r['response']}"
+                for label, r in zip(labels, candidates)
+            ),
+        })
+    return packets
+
+
+def build_stage2_prompt(
+    user_query: str,
+    packet: Dict[str, Any],
+    history_context: str = ""
+) -> str:
+    """Build the JSON-output review prompt for one evaluator (R3.1 + R4)."""
+    dimensions_text = "\n".join(
+        f"{i}. {name} — {description}"
+        for i, (name, description) in enumerate(EVAL_DIMENSIONS, start=1)
+    )
+    labels_list = ", ".join(packet["labels"])
+
+    return f"""{_history_section(history_context)}You are evaluating anonymized responses to the following question:
+
+Question: {user_query}
+
+Here are the responses (anonymized, in random order):
+
+{packet['responses_text']}
+
+Evaluate each response along these dimensions before ranking:
+{dimensions_text}
+
+Response length is NOT a quality indicator. A concise, accurate answer should rank above a verbose answer with equal or lower substance.
+
+Output a single JSON object in EXACTLY this format:
+
+{{
+  "evaluations": [
+    {{"label": "Response A", "strengths": "...", "weaknesses": "..."}}
+  ],
+  "ranking": ["Response C", "Response A", "Response B"]
+}}
+
+Rules:
+- "evaluations" must contain one entry per response ({labels_list}), with strengths/weaknesses grounded in the dimensions above
+- "ranking" must list ALL of these labels exactly once, best first: {labels_list}
+- Output ONLY the JSON object — no markdown fences, no commentary before or after"""
+
+
+def parse_stage2_json(text: str) -> Optional[Dict[str, Any]]:
+    """Parse evaluator output: strip optional ```json fences, then json.loads."""
+    cleaned = text.strip()
+    fence_match = re.match(r"^```(?:json)?\s*(.*?)\s*```$", cleaned, re.DOTALL)
+    if fence_match:
+        cleaned = fence_match.group(1)
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        pass
+    # Fallback: extract the outermost {...} block from surrounding prose
+    brace_match = re.search(r"\{.*\}", cleaned, re.DOTALL)
+    if brace_match:
+        try:
+            return json.loads(brace_match.group())
+        except json.JSONDecodeError:
+            return None
+    return None
+
+
+def validate_stage2_payload(
+    payload: Any,
+    expected_labels: List[str]
+) -> Optional[str]:
+    """
+    R3.2: Validate an evaluator's parsed output.
+
+    Returns an error description, or None if the payload is valid.
+    """
+    if not isinstance(payload, dict):
+        return "output is not a JSON object"
+    ranking = payload.get("ranking")
+    if not isinstance(ranking, list) or not all(isinstance(x, str) for x in ranking):
+        return '"ranking" must be a list of label strings'
+    expected = set(expected_labels)
+    duplicates = sorted({x for x in ranking if ranking.count(x) > 1})
+    if duplicates:
+        return f"duplicate labels in ranking: {duplicates}"
+    unknown = [x for x in ranking if x not in expected]
+    if unknown:
+        return f"unknown labels in ranking: {unknown} (valid labels: {sorted(expected)})"
+    missing = sorted(expected - set(ranking))
+    if missing:
+        return f"missing labels in ranking: {missing}"
+    return None
+
+
+async def _run_evaluator(
+    user_query: str,
+    packet: Dict[str, Any],
+    history_context: str = "",
+    query_fn: Optional[Callable] = None
+) -> Optional[Dict[str, Any]]:
+    """
+    Run one evaluator with validation and a single retry (R3.2).
+
+    Returns the stage2 result dict, or None if the evaluator failed twice
+    (it is then dropped and aggregation proceeds with the remaining ballots).
+    """
+    if query_fn is None:
+        query_fn = query_model
+
+    prompt = build_stage2_prompt(user_query, packet, history_context)
+    content = prompt
+    for attempt in range(2):
+        response = await query_fn(
+            packet["evaluator"], [{"role": "user", "content": content}]
+        )
+        text = (response or {}).get("content") or ""
+        if not text:
+            error = "no response from model"
+        else:
+            payload = parse_stage2_json(text)
+            error = (
+                "output is not valid JSON"
+                if payload is None
+                else validate_stage2_payload(payload, packet["labels"])
+            )
+            if error is None:
+                return {
+                    "model": packet["evaluator"],
+                    "ranking": text,
+                    "parsed_ranking": payload["ranking"],
+                    "evaluations": payload.get("evaluations", []),
+                    "label_to_model": packet["label_to_model"],
+                }
+        print(f"[stage2] {packet['evaluator']} attempt {attempt + 1} rejected: {error}")
+        content = (
+            f"{prompt}\n\nYour previous output was rejected: {error}. "
+            "Output ONLY the corrected JSON object."
+        )
+
+    print(f"[stage2] {packet['evaluator']} dropped after retry; aggregating without it")
+    return None
+
+
 async def stage2_collect_rankings(
     user_query: str,
     stage1_results: List[Dict[str, Any]],
     history_context: str = ""
-) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
+) -> List[Dict[str, Any]]:
     """
-    Stage 2: Each model ranks the anonymized responses.
+    Stage 2: Each model ranks the anonymized responses of its peers.
 
-    Args:
-        user_query: The original user query
-        stage1_results: Results from Stage 1
-        history_context: Optional formatted conversation history
+    Each evaluator gets its own packet (self excluded, independently shuffled,
+    own label mapping) and returns validated JSON. Failed evaluators are
+    dropped rather than blocking the pipeline.
 
     Returns:
-        Tuple of (rankings list, label_to_model mapping)
+        List of result dicts, each carrying its own 'label_to_model' mapping
     """
-    # Create anonymized labels for responses (Response A, Response B, etc.)
-    labels = [chr(65 + i) for i in range(len(stage1_results))]  # A, B, C, ...
-
-    # Create mapping from label to model name
-    label_to_model = {
-        f"Response {label}": result['model']
-        for label, result in zip(labels, stage1_results)
-    }
-
-    # Build the ranking prompt
-    responses_text = "\n\n".join([
-        f"Response {label}:\n{result['response']}"
-        for label, result in zip(labels, stage1_results)
+    packets = build_evaluator_packets(stage1_results)
+    results = await asyncio.gather(*[
+        _run_evaluator(user_query, packet, history_context)
+        for packet in packets
     ])
+    return [r for r in results if r is not None]
 
-    ranking_prompt = f"""{_history_section(history_context)}You are evaluating different responses to the following question:
 
-Question: {user_query}
+# Per-evaluator cap on condensed notes injected into the chairman prompt (R2)
+EVALUATOR_NOTES_MAX_CHARS = 1200
 
-Here are the responses from different models (anonymized):
 
-{responses_text}
+def format_aggregate_section(aggregate: Dict[str, Any]) -> str:
+    """Render the AGGREGATED PEER RANKING block for the chairman prompt."""
+    lines = []
+    for position, model in enumerate(aggregate["order"], start=1):
+        stats = aggregate["models"][model]
+        line = (
+            f"{position}. {model} — avg rank {stats['average_rank']}, "
+            f"Borda score {stats['borda']:.0f}, "
+            f"ranked by {stats['rankings_count']} evaluators"
+        )
+        if stats["disputed"]:
+            line += (
+                f" [DISPUTED: ranked #{min(stats['positions'])} by one evaluator, "
+                f"#{max(stats['positions'])} by another]"
+            )
+        lines.append(line)
+    return "\n".join(lines)
 
-Your task:
-1. First, evaluate each response individually. For each response, explain what it does well and what it does poorly.
-2. Then, at the very end of your response, provide a final ranking.
 
-IMPORTANT: Your final ranking MUST be formatted EXACTLY as follows:
-- Start with the line "FINAL RANKING:" (all caps, with colon)
-- Then list the responses from best to worst as a numbered list
-- Each line should be: number, period, space, then ONLY the response label (e.g., "1. Response A")
-- Do not add any other text or explanations in the ranking section
-
-Example of the correct format for your ENTIRE response:
-
-Response A provides good detail on X but misses Y...
-Response B is accurate but lacks depth on Z...
-Response C offers the most comprehensive answer...
-
-FINAL RANKING:
-1. Response C
-2. Response A
-3. Response B
-
-Now provide your evaluation and ranking:"""
-
-    messages = [{"role": "user", "content": ranking_prompt}]
-
-    # Get rankings from all council models in parallel
-    responses = await query_models_parallel(COUNCIL_MODELS, messages)
-
-    # Format results
-    stage2_results = []
-    for model, response in responses.items():
-        if response is not None:
-            full_text = response.get('content', '')
-            parsed = parse_ranking_from_text(full_text)
-            stage2_results.append({
-                "model": model,
-                "ranking": full_text,
-                "parsed_ranking": parsed
-            })
-
-    return stage2_results, label_to_model
+def format_evaluator_notes(stage2_results: List[Dict[str, Any]]) -> str:
+    """Condense each evaluator's strengths/weaknesses notes, de-anonymized."""
+    blocks = []
+    for result in stage2_results:
+        mapping = result.get("label_to_model", {})
+        notes = []
+        for evaluation in result.get("evaluations", []):
+            if not isinstance(evaluation, dict):
+                continue
+            label = evaluation.get("label", "")
+            model = mapping.get(label, label)
+            strengths = str(evaluation.get("strengths", "")).strip()
+            weaknesses = str(evaluation.get("weaknesses", "")).strip()
+            notes.append(f"- {model}: strengths: {strengths} | weaknesses: {weaknesses}")
+        block = "\n".join(notes)
+        if len(block) > EVALUATOR_NOTES_MAX_CHARS:
+            block = block[:EVALUATOR_NOTES_MAX_CHARS] + "…"
+        blocks.append(f"Evaluator {result['model']}:\n{block}")
+    return "\n\n".join(blocks)
 
 
 async def stage3_synthesize_final(
     user_query: str,
     stage1_results: List[Dict[str, Any]],
     stage2_results: List[Dict[str, Any]],
-    history_context: str = ""
+    history_context: str = "",
+    aggregate: Optional[Dict[str, Any]] = None
 ) -> Dict[str, Any]:
     """
     Stage 3: Chairman synthesizes final response.
 
+    The chairman receives the programmatically aggregated peer ranking plus
+    condensed evaluator notes (R2) instead of raw Stage 2 transcripts.
+
     Args:
         user_query: The original user query
         stage1_results: Individual model responses from Stage 1
-        stage2_results: Rankings from Stage 2
+        stage2_results: Validated rankings from Stage 2
         history_context: Optional formatted conversation history
+        aggregate: Output of aggregate_rankings(); computed here if omitted
 
     Returns:
         Dict with 'model' and 'response' keys
     """
-    import asyncio
+    if aggregate is None:
+        aggregate = aggregate_rankings(stage2_results)
 
-    # Build comprehensive context for chairman
     stage1_text = "\n\n".join([
         f"Model: {result['model']}\nResponse: {result['response']}"
         for result in stage1_results
     ])
 
-    stage2_text = "\n\n".join([
-        f"Model: {result['model']}\nRanking: {result['ranking']}"
-        for result in stage2_results
-    ])
-
-    chairman_prompt = f"""{_history_section(history_context)}You are the Chairman of an LLM Council. Multiple AI models have provided responses to a user's question, and then ranked each other's responses.
+    chairman_prompt = f"""{_history_section(history_context)}You are the Chairman of an LLM Council. Multiple AI models have provided responses to a user's question, and then anonymously ranked each other's responses (each model did NOT rank its own answer).
 
 Original Question: {user_query}
 
 STAGE 1 - Individual Responses:
 {stage1_text}
 
-STAGE 2 - Peer Rankings:
-{stage2_text}
+AGGREGATED PEER RANKING (computed programmatically from all peer ballots):
+{format_aggregate_section(aggregate)}
 
-Your task as Chairman is to synthesize all of this information into a single, comprehensive, accurate answer to the user's original question. Consider:
-- The individual responses and their insights
-- The peer rankings and what they reveal about response quality
-- Any patterns of agreement or disagreement
+EVALUATOR NOTES (condensed):
+{format_evaluator_notes(stage2_results)}
+
+Your task as Chairman is to synthesize all of this information into a single, comprehensive, accurate answer to the user's original question.
+
+Treat the aggregated peer ranking as the primary signal of response quality, but do not follow it blindly: if you find that the majority of responses share a common error, you may overturn the consensus — state your reasoning explicitly when you do. Pay particular attention to responses marked DISPUTED, where evaluators disagreed sharply.
 
 Provide a clear, well-reasoned final answer that represents the council's collective wisdom:"""
 
@@ -272,85 +460,66 @@ Provide a clear, well-reasoned final answer that represents the council's collec
     }
 
 
-def parse_ranking_from_text(ranking_text: str) -> List[str]:
+def aggregate_rankings(stage2_results: List[Dict[str, Any]]) -> Dict[str, Any]:
     """
-    Parse the FINAL RANKING section from the model's response.
+    R2: Programmatically aggregate validated peer rankings.
 
-    Args:
-        ranking_text: The full text response from the model
+    Each ballot uses the evaluator's own label_to_model mapping (labels are
+    per-evaluator after R1.2). Self-evaluations never appear because packets
+    exclude the evaluator's own answer, so each model receives at most N-1
+    ballots.
+
+    Borda count: on a ballot ranking k responses, position p earns k - p
+    points (best gets k - 1, worst gets 0).
+
+    Disputed: a model's best and worst received positions differ by >= 2.
 
     Returns:
-        List of response labels in ranked order
-    """
-    import re
-
-    # Look for "FINAL RANKING:" section
-    if "FINAL RANKING:" in ranking_text:
-        # Extract everything after "FINAL RANKING:"
-        parts = ranking_text.split("FINAL RANKING:")
-        if len(parts) >= 2:
-            ranking_section = parts[1]
-            # Try to extract numbered list format (e.g., "1. Response A")
-            # This pattern looks for: number, period, optional space, "Response X"
-            numbered_matches = re.findall(r'\d+\.\s*Response [A-Z]', ranking_section)
-            if numbered_matches:
-                # Extract just the "Response X" part
-                return [re.search(r'Response [A-Z]', m).group() for m in numbered_matches]
-
-            # Fallback: Extract all "Response X" patterns in order
-            matches = re.findall(r'Response [A-Z]', ranking_section)
-            return matches
-
-    # Fallback: try to find any "Response X" patterns in order
-    matches = re.findall(r'Response [A-Z]', ranking_text)
-    return matches
-
-
-def calculate_aggregate_rankings(
-    stage2_results: List[Dict[str, Any]],
-    label_to_model: Dict[str, str]
-) -> List[Dict[str, Any]]:
-    """
-    Calculate aggregate rankings across all models.
-
-    Args:
-        stage2_results: Rankings from each model
-        label_to_model: Mapping from anonymous labels to model names
-
-    Returns:
-        List of dicts with model name and average rank, sorted best to worst
+        {
+            "models": {model: {average_rank, borda, rankings_count,
+                               positions, disputed}},
+            "order": [models sorted by Borda desc, then avg rank asc]
+        }
     """
     from collections import defaultdict
 
-    # Track positions for each model
-    model_positions = defaultdict(list)
+    positions_by_model = defaultdict(list)
+    borda_by_model = defaultdict(int)
 
-    for ranking in stage2_results:
-        ranking_text = ranking['ranking']
+    for result in stage2_results:
+        ranking = result.get("parsed_ranking") or []
+        mapping = result.get("label_to_model") or {}
+        ballot_size = len(ranking)
+        for position, label in enumerate(ranking, start=1):
+            model = mapping.get(label)
+            if model is None:
+                continue
+            positions_by_model[model].append(position)
+            borda_by_model[model] += ballot_size - position
 
-        # Parse the ranking from the structured format
-        parsed_ranking = parse_ranking_from_text(ranking_text)
+    models = {}
+    for model, positions in positions_by_model.items():
+        models[model] = {
+            "average_rank": round(sum(positions) / len(positions), 2),
+            "borda": borda_by_model[model],
+            "rankings_count": len(positions),
+            "positions": positions,
+            "disputed": max(positions) - min(positions) >= 2,
+        }
 
-        for position, label in enumerate(parsed_ranking, start=1):
-            if label in label_to_model:
-                model_name = label_to_model[label]
-                model_positions[model_name].append(position)
+    order = sorted(
+        models,
+        key=lambda m: (-models[m]["borda"], models[m]["average_rank"])
+    )
+    return {"models": models, "order": order}
 
-    # Calculate average position for each model
-    aggregate = []
-    for model, positions in model_positions.items():
-        if positions:
-            avg_rank = sum(positions) / len(positions)
-            aggregate.append({
-                "model": model,
-                "average_rank": round(avg_rank, 2),
-                "rankings_count": len(positions)
-            })
 
-    # Sort by average rank (lower is better)
-    aggregate.sort(key=lambda x: x['average_rank'])
-
-    return aggregate
+def aggregate_rankings_list(aggregate: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Flatten aggregate_rankings() output into the sorted list the API returns."""
+    return [
+        {"model": model, **aggregate["models"][model]}
+        for model in aggregate["order"]
+    ]
 
 
 async def generate_conversation_title(user_query: str) -> str:
@@ -393,20 +562,30 @@ Title:"""
 
 async def run_full_council(
     user_query: str,
-    history_context: str = ""
+    history_context: str = "",
+    stage2_history_context: Optional[str] = None,
+    profile: str = "default"
 ) -> Tuple[List, List, Dict, Dict]:
     """
     Run the complete 3-stage council process.
 
     Args:
         user_query: The user's question
-        history_context: Optional formatted conversation history
+        history_context: Optional formatted conversation history (Stage 1/3)
+        stage2_history_context: Truncated history for Stage 2 evaluators (R6);
+            falls back to history_context when not provided
+        profile: PROMPT_PROFILES key applied to all Stage 1 models (R5)
 
     Returns:
         Tuple of (stage1_results, stage2_results, stage3_result, metadata)
     """
+    if stage2_history_context is None:
+        stage2_history_context = history_context
+
     # Stage 1: Collect individual responses
-    stage1_results = await stage1_collect_responses(user_query, history_context)
+    stage1_results = await stage1_collect_responses(
+        user_query, history_context, profile
+    )
 
     # If no models responded successfully, return error
     if not stage1_results:
@@ -415,26 +594,25 @@ async def run_full_council(
             "response": "All models failed to respond. Please try again."
         }, {}
 
-    # Stage 2: Collect rankings
-    stage2_results, label_to_model = await stage2_collect_rankings(
-        user_query, stage1_results, history_context
+    # Stage 2: Collect rankings (per-evaluator anonymization, self excluded)
+    stage2_results = await stage2_collect_rankings(
+        user_query, stage1_results, stage2_history_context
     )
 
-    # Calculate aggregate rankings
-    aggregate_rankings = calculate_aggregate_rankings(stage2_results, label_to_model)
+    # Programmatic aggregation between Stage 2 and Stage 3 (R2)
+    aggregate = aggregate_rankings(stage2_results)
 
     # Stage 3: Synthesize final answer
     stage3_result = await stage3_synthesize_final(
         user_query,
         stage1_results,
         stage2_results,
-        history_context
+        history_context,
+        aggregate
     )
 
-    # Prepare metadata
     metadata = {
-        "label_to_model": label_to_model,
-        "aggregate_rankings": aggregate_rankings
+        "aggregate_rankings": aggregate_rankings_list(aggregate)
     }
 
     return stage1_results, stage2_results, stage3_result, metadata

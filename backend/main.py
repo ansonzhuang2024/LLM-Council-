@@ -10,7 +10,17 @@ import json
 import asyncio
 
 from . import storage
-from .council import run_full_council, generate_conversation_title, stage1_collect_responses, stage2_collect_rankings, stage3_synthesize_final, calculate_aggregate_rankings, format_conversation_history
+from .config import PROMPT_PROFILES, STAGE2_HISTORY_MAX_TURNS
+from .council import (
+    run_full_council,
+    generate_conversation_title,
+    stage1_collect_responses,
+    stage2_collect_rankings,
+    stage3_synthesize_final,
+    aggregate_rankings,
+    aggregate_rankings_list,
+    format_conversation_history,
+)
 
 app = FastAPI(title="LLM Council API")
 
@@ -32,6 +42,7 @@ class CreateConversationRequest(BaseModel):
 class SendMessageRequest(BaseModel):
     """Request to send a message in a conversation."""
     content: str
+    profile: str = "default"  # PROMPT_PROFILES key (R5): "default" | "critique"
 
 
 class ConversationMetadata(BaseModel):
@@ -90,11 +101,18 @@ async def send_message(conversation_id: str, request: SendMessageRequest):
     if conversation is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
+    if request.profile not in PROMPT_PROFILES:
+        raise HTTPException(status_code=400, detail=f"Unknown profile: {request.profile}")
+
     # Check if this is the first message
     is_first_message = len(conversation["messages"]) == 0
 
-    # Format history from messages BEFORE the new user message is added
+    # Format history from messages BEFORE the new user message is added.
+    # Stage 2 evaluators get a shorter history than Stage 1/3 (R6).
     history_context = format_conversation_history(conversation["messages"])
+    stage2_history_context = format_conversation_history(
+        conversation["messages"], max_turns=STAGE2_HISTORY_MAX_TURNS
+    )
 
     # Add user message
     storage.add_user_message(conversation_id, request.content)
@@ -107,7 +125,9 @@ async def send_message(conversation_id: str, request: SendMessageRequest):
     # Run the 3-stage council process
     stage1_results, stage2_results, stage3_result, metadata = await run_full_council(
         request.content,
-        history_context
+        history_context,
+        stage2_history_context,
+        request.profile
     )
 
     # Add assistant message with all stages
@@ -138,11 +158,18 @@ async def send_message_stream(conversation_id: str, request: SendMessageRequest)
     if conversation is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
+    if request.profile not in PROMPT_PROFILES:
+        raise HTTPException(status_code=400, detail=f"Unknown profile: {request.profile}")
+
     # Check if this is the first message
     is_first_message = len(conversation["messages"]) == 0
 
-    # Format history from messages BEFORE the new user message is added
+    # Format history from messages BEFORE the new user message is added.
+    # Stage 2 evaluators get a shorter history than Stage 1/3 (R6).
     history_context = format_conversation_history(conversation["messages"])
+    stage2_history_context = format_conversation_history(
+        conversation["messages"], max_turns=STAGE2_HISTORY_MAX_TURNS
+    )
 
     async def event_generator():
         try:
@@ -156,18 +183,18 @@ async def send_message_stream(conversation_id: str, request: SendMessageRequest)
 
             # Stage 1: Collect responses
             yield f"data: {json.dumps({'type': 'stage1_start'})}\n\n"
-            stage1_results = await stage1_collect_responses(request.content, history_context)
+            stage1_results = await stage1_collect_responses(request.content, history_context, request.profile)
             yield f"data: {json.dumps({'type': 'stage1_complete', 'data': stage1_results})}\n\n"
 
-            # Stage 2: Collect rankings
+            # Stage 2: Collect rankings (per-evaluator anonymization, R6 truncated history)
             yield f"data: {json.dumps({'type': 'stage2_start'})}\n\n"
-            stage2_results, label_to_model = await stage2_collect_rankings(request.content, stage1_results, history_context)
-            aggregate_rankings = calculate_aggregate_rankings(stage2_results, label_to_model)
-            yield f"data: {json.dumps({'type': 'stage2_complete', 'data': stage2_results, 'metadata': {'label_to_model': label_to_model, 'aggregate_rankings': aggregate_rankings}})}\n\n"
+            stage2_results = await stage2_collect_rankings(request.content, stage1_results, stage2_history_context)
+            aggregate = aggregate_rankings(stage2_results)
+            yield f"data: {json.dumps({'type': 'stage2_complete', 'data': stage2_results, 'metadata': {'aggregate_rankings': aggregate_rankings_list(aggregate)}})}\n\n"
 
             # Stage 3: Synthesize final answer
             yield f"data: {json.dumps({'type': 'stage3_start'})}\n\n"
-            stage3_result = await stage3_synthesize_final(request.content, stage1_results, stage2_results, history_context)
+            stage3_result = await stage3_synthesize_final(request.content, stage1_results, stage2_results, history_context, aggregate)
             yield f"data: {json.dumps({'type': 'stage3_complete', 'data': stage3_result})}\n\n"
 
             # Wait for title generation if it was started

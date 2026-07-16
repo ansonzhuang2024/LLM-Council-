@@ -21,13 +21,19 @@ export default function Stage2({ rankings, labelToModel, aggregateRankings }) {
     return null;
   }
 
+  // Labels are per-evaluator (each evaluator sees an independently shuffled,
+  // self-excluded set), so use the mapping carried by each ranking entry.
+  // Fall back to the legacy global mapping for old conversations.
+  const activeMapping = rankings[activeTab].label_to_model || labelToModel;
+
   return (
     <div className="stage stage2">
       <h3 className="stage-title">Stage 2: Peer Rankings</h3>
 
       <h4>Raw Evaluations</h4>
       <p className="stage-description">
-        Each model evaluated all responses (anonymized as Response A, B, C, etc.) and provided rankings.
+        Each model evaluated its peers' responses (its own answer excluded), with anonymous labels
+        assigned in an independently shuffled order per evaluator.
         Below, model names are shown in <strong>bold</strong> for readability, but the original evaluation used anonymous labels.
       </p>
 
@@ -49,7 +55,7 @@ export default function Stage2({ rankings, labelToModel, aggregateRankings }) {
         </div>
         <div className="ranking-content markdown-content">
           <ReactMarkdown>
-            {deAnonymizeText(rankings[activeTab].ranking, labelToModel)}
+            {deAnonymizeText(rankings[activeTab].ranking, activeMapping)}
           </ReactMarkdown>
         </div>
 
@@ -60,8 +66,8 @@ export default function Stage2({ rankings, labelToModel, aggregateRankings }) {
             <ol>
               {rankings[activeTab].parsed_ranking.map((label, i) => (
                 <li key={i}>
-                  {labelToModel && labelToModel[label]
-                    ? labelToModel[label].split('/')[1] || labelToModel[label]
+                  {activeMapping && activeMapping[label]
+                    ? activeMapping[label].split('/')[1] || activeMapping[label]
                     : label}
                 </li>
               ))}

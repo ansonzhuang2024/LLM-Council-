@@ -24,22 +24,22 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 
 **`council.py`** - The Core Logic
 - `format_conversation_history()`: Renders the last `MAX_HISTORY_TURNS` (user, assistant) pairs as a text block for multi-turn follow-ups. Each turn = user question + Stage 3 final answer ONLY — Stage 1/2 raw outputs are deliberately excluded (they contain model names and would break Stage 2 anonymization on later turns). Skips orphaned user messages (failed council runs) and turns whose stage3 response starts with "Error:". Injected into all three stage prompts via the optional `history_context` param; `main.py` computes it from `conversation["messages"]` before the new user message is persisted.
-- `stage1_collect_responses()`: Parallel queries to all council models
+- `stage1_collect_responses()`: Parallel queries to all council models; optional `profile` param prepends a PROMPT_PROFILES prefix (e.g. "critique") for ALL models
+- `build_evaluator_packets()`: One packet per evaluator — the evaluator's own Stage 1 answer is EXCLUDED (no self-eval), response order independently shuffled per evaluator, labels (Response A/B/C) assigned after shuffling. So `label_to_model` is PER-EVALUATOR, not global.
 - `stage2_collect_rankings()`:
-  - Anonymizes responses as "Response A, B, C, etc."
-  - Creates `label_to_model` mapping for de-anonymization
-  - Prompts models to evaluate and rank (with strict format requirements)
-  - Returns tuple: (rankings_list, label_to_model_dict)
-  - Each ranking includes both raw text and `parsed_ranking` list
-- `stage3_synthesize_final()`: Chairman synthesizes from all responses + rankings
-- `parse_ranking_from_text()`: Extracts "FINAL RANKING:" section, handles both numbered lists and plain format
-- `calculate_aggregate_rankings()`: Computes average rank position across all peer evaluations
+  - Each evaluator receives its own packet and must output JSON: `{"evaluations": [{label, strengths, weaknesses}], "ranking": [labels]}`
+  - `parse_stage2_json()` strips ```json fences; `validate_stage2_payload()` rejects missing/duplicate/hallucinated labels
+  - Validation failure → 1 retry with error note; still failing → evaluator dropped, pipeline continues
+  - Returns list only (no global mapping); each result carries its own `label_to_model`
+- `aggregate_rankings()`: Programmatic aggregation between Stage 2 and 3 — Borda count (k-p points per ballot), average rank, `disputed` flag when position spread ≥ 2. `aggregate_rankings_list()` flattens for API metadata.
+- `stage3_synthesize_final()`: Chairman receives Stage 1 responses + AGGREGATED PEER RANKING + condensed evaluator notes (NOT raw Stage 2 transcripts). Instructed to treat aggregate as primary signal but may overturn consensus with stated reasoning (no fixed weights by design).
+- Stage 2 history is truncated to `STAGE2_HISTORY_MAX_TURNS` (config); Stage 1/3 keep full `MAX_HISTORY_TURNS`.
 
 **`storage.py`**
 - JSON-based conversation storage in `data/conversations/`
 - Each conversation: `{id, created_at, messages[]}`
 - Assistant messages contain: `{role, stage1, stage2, stage3}`
-- Note: metadata (label_to_model, aggregate_rankings) is NOT persisted to storage, only returned via API
+- Note: metadata (aggregate_rankings) is NOT persisted to storage, only returned via API; per-evaluator label_to_model IS persisted inside each stage2 result
 
 **`main.py`**
 - FastAPI app with CORS enabled for localhost:5173 and localhost:3000
@@ -81,23 +81,14 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 
 ## Key Design Decisions
 
-### Stage 2 Prompt Format
-The Stage 2 prompt is very specific to ensure parseable output:
-```
-1. Evaluate each response individually first
-2. Provide "FINAL RANKING:" header
-3. Numbered list format: "1. Response C", "2. Response A", etc.
-4. No additional text after ranking section
-```
-
-This strict format allows reliable parsing while still getting thoughtful evaluations.
+### Stage 2 Output Format
+Stage 2 evaluators must output a single JSON object (evaluations + ranking), evaluated against a 4-dimension rubric (`EVAL_DIMENSIONS` in config.py: Accuracy, Completeness, Reasoning quality, Actionability). The prompt explicitly states response length is not a quality signal. Final output stays a RANKING (no per-dimension score weighting — absolute scores have lower inter-evaluator consistency than rankings).
 
 ### De-anonymization Strategy
-- Models receive: "Response A", "Response B", etc.
-- Backend creates mapping: `{"Response A": "openai/gpt-5.1", ...}`
-- Frontend displays model names in **bold** for readability
-- Users see explanation that original evaluation used anonymous labels
-- This prevents bias while maintaining transparency
+- Each evaluator receives its own anonymized set: own answer excluded, order independently shuffled, labels assigned post-shuffle
+- The same "Response A" maps to DIFFERENT models for different evaluators — mapping lives on each stage2 result (`result["label_to_model"]`), not globally
+- Frontend (Stage2.jsx) de-anonymizes per-tab using the active ranking's own mapping
+- This prevents self-preference, position bias, and cross-evaluator collusion while maintaining transparency
 
 ### Error Handling Philosophy
 - Continue with successful responses if some models fail (graceful degradation)
